@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Form Data Extractor</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+        // --- Firebase Initialization (Mandatory Global Variables) ---
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db = null;
+        let auth = null;
+        let app = null;
+        let userId = 'anonymous';
+
+        if (firebaseConfig) {
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+            
+            // Log in using the custom token or anonymously
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    userId = user.uid;
+                } else {
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                        userId = auth.currentUser?.uid || crypto.randomUUID();
+                        console.log("Firebase Auth Ready. User ID:", userId);
+                    } catch (error) {
+                        console.error("Firebase Sign-in Failed:", error);
+                    }
+                }
+            });
+        }
+
+        // --- Core Gemini API Logic ---
+
+        const API_MODEL = "gemini-2.5-flash-preview-09-2025";
+        const API_KEY = ""; // Canvas environment will inject this if empty
+
+        /**
+         * Converts a local file to a base64 string for the API call.
+         * @param {File} file The file object from the input.
+         * @returns {Promise<string>} Base64 data string.
+         */
+        function fileToBase64(file) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(reader.result.split(',')[1]);
+                reader.onerror = error => reject(error);
+                reader.readAsDataURL(file);
+            });
+        }
+
+        /**
+         * Exponential backoff retry logic for fetch calls.
+         * @param {function} fn The async function to execute.
+         * @param {number} retries Max number of retries.
+         */
+        async function fetchWithRetry(fn, retries = 5) {
+            for (let i = 0; i < retries; i++) {
+                try {
+                    return await fn();
+                } catch (error) {
+                    if (i === retries - 1) throw error;
+                    const delay = Math.pow(2, i) * 1000 + Math.random() * 1000;
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                }
+            }
+        }
+
+        async function scanAndExtractData() {
+            const fileInput = document.getElementById('formFile');
+            const outputDiv = document.getElementById('extractionOutput');
+            const statusDiv = document.getElementById('statusMessage');
+            const recipientEmail = document.getElementById('recipientEmail').value;
+            const sendButton = document.getElementById('sendButton');
+
+            if (fileInput.files.length === 0) {
+                statusDiv.textContent = "Please select an image file (JPG or PNG) of the form.";
+                return;
+            }
+
+            const imageFile = fileInput.files[0];
+            const mimeType = imageFile.type;
+
+            if (!mimeType.startsWith('image/')) {
+                statusDiv.textContent = "Error: Please upload a JPG or PNG image file.";
+                return;
+            }
+
+            // UI updates
+            statusDiv.textContent = "Scanning and extracting data... Please wait.";
+            outputDiv.innerHTML = '';
+            sendButton.disabled = true;
+
+            try {
+                const base64ImageData = await fileToBase64(imageFile);
+
+                const systemPrompt = `You are an expert OCR and data extraction system for academic forms. Your task is to analyze the provided image of a student registration or checklist form. Identify and extract all printed field names and the corresponding handwritten or checked values. Structure the output clearly as key-value pairs in a concise, readable summary. For any selected course, just list the course name. Use Markdown formatting for clarity.`;
+                const userQuery = "Extract the data from this form, focusing on the student's personal information, selected diploma type, and the full list of chosen courses/electives. Be thorough.";
+                
+                const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${API_MODEL}:generateContent?key=${API_KEY}`;
+                
+                const payload = {
+                    contents: [
+                        {
+                            role: "user",
+                            parts: [
+                                { text: userQuery },
+                                {
+                                    inlineData: {
+                                        mimeType: mimeType,
+                                        data: base64ImageData
+                                    }
+                                }
+                            ]
+                        }
+                    ],
+                    systemInstruction: {
+                        parts: [{ text: systemPrompt }]
+                    },
+                };
+
+                const response = await fetchWithRetry(() => 
+                    fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    })
+                );
+
+                if (!response.ok) {
+                    throw new Error(`API request failed with status ${response.status}`);
+                }
+
+                const result = await response.json();
+                const extractedText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+
+                if (extractedText) {
+                    // Display results
+                    outputDiv.innerHTML = `
+                        <h3 class="text-lg font-semibold text-gray-800 mb-2">Extracted Data Summary:</h3>
+                        <div class="bg-gray-50 p-4 rounded-lg border border-gray-200 whitespace-pre-wrap">
+                            ${extractedText}
+                        </div>
+                    `;
+                    statusDiv.textContent = "Extraction complete! Review the data below before sending.";
+                    sendButton.disabled = false;
+                } else {
+                    statusDiv.textContent = "Error: Could not extract data. The image might be unclear or the model response was empty.";
+                }
+
+            } catch (error) {
+                console.error("Extraction Failed:", error);
+                statusDiv.textContent = `An error occurred during extraction. Details: ${error.message}`;
+            }
+        }
+
+        function simulateSendData() {
+            const recipientEmail = document.getElementById('recipientEmail').value;
+            const outputDiv = document.getElementById('extractionOutput');
+            const statusDiv = document.getElementById('statusMessage');
+
+            if (!recipientEmail || !outputDiv.innerHTML) {
+                statusDiv.textContent = "Please extract data and provide a valid email before sending.";
+                return;
+            }
+
+            // In a real application, you would send the extractedText to a server here, 
+            // which would then email it to the recipientEmail.
+
+            statusDiv.innerHTML = `
+                <span class="text-green-600 font-semibold">Success!</span>
+                The extracted data has been simulated to be sent to
+                <span class="font-mono bg-green-100 p-1 rounded">${recipientEmail}</span>.
+                <br>
+                (Note: This is a simulation. In a real-world app, a backend server would handle the actual email sending.)
+            `;
+            // Disable send button after simulation
+            document.getElementById('sendButton').disabled = true;
+        }
+
+        window.onload = () => {
+            document.getElementById('scanButton').addEventListener('click', scanAndExtractData);
+            document.getElementById('sendButton').addEventListener('click', simulateSendData);
+            document.getElementById('formFile').addEventListener('change', () => {
+                document.getElementById('statusMessage').textContent = "File selected. Ready to scan.";
+                document.getElementById('extractionOutput').innerHTML = "";
+                document.getElementById('sendButton').disabled = true;
+            });
+        };
+    </script>
+    <style>
+        body { font-family: 'Inter', sans-serif; }
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen p-4 sm:p-8">
+
+    <div class="max-w-4xl mx-auto bg-white shadow-xl rounded-xl p-6 md:p-10">
+        <h1 class="text-3xl font-extrabold text-blue-800 mb-4 border-b pb-2">AI Form Data Extractor</h1>
+        <p class="text-gray-600 mb-6">
+            Upload an image of your completed checklist or choice card. The system will use AI to scan the writing and extract the data for submission.
+        </p>
+
+        <!-- User ID Display for Collaboration/Debugging -->
+        <div id="userIdDisplay" class="text-xs text-gray-500 mb-4 bg-gray-100 p-2 rounded hidden">
+            User ID: <span id="currentUserId" class="font-mono">...</span>
+        </div>
+        <script>
+             const currentUserIdSpan = document.getElementById('currentUserId');
+             if (currentUserIdSpan) {
+                // Display the placeholder/final ID if available
+                currentUserIdSpan.textContent = typeof auth !== 'undefined' && auth.currentUser ? auth.currentUser.uid : 'Authenticating...';
+                document.getElementById('userIdDisplay').classList.remove('hidden');
+             }
+        </script>
+
+        <!-- Input Section -->
+        <div class="space-y-4 mb-6 p-4 border border-gray-200 rounded-lg bg-gray-50">
+            <div>
+                <label for="formFile" class="block text-sm font-medium text-gray-700 mb-1">1. Upload Image of Completed Form (JPG or PNG)</label>
+                <!-- Note about PDF complexity -->
+                <p class="text-xs text-red-500 mb-2">
+                    <strong class="font-bold">IMPORTANT:</strong> Please upload an image (photo/screenshot) of the form, not the original PDF. This ensures the highest quality text extraction.
+                </p>
+                <input type="file" id="formFile" accept="image/png, image/jpeg" class="w-full text-sm text-gray-900 border border-gray-300 rounded-lg cursor-pointer bg-white focus:outline-none p-2.5">
+            </div>
+
+            <div>
+                <label for="recipientEmail" class="block text-sm font-medium text-gray-700 mb-1">2. Recipient Email Address</label>
+                <input type="email" id="recipientEmail" value="counselor@school.edu" placeholder="e.g., recipient@example.com" class="w-full p-2.5 border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500">
+            </div>
+
+            <button id="scanButton" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-4 rounded-lg transition duration-300 shadow-md transform hover:scale-[1.01]">
+                3. Scan & Extract Data (AI Analysis)
+            </button>
+        </div>
+        
+        <!-- Status & Output Section -->
+        <div class="mt-8">
+            <div id="statusMessage" class="text-center p-3 mb-4 rounded-lg text-sm text-gray-800 bg-yellow-100 border border-yellow-200">
+                Awaiting file selection...
+            </div>
+
+            <div id="extractionOutput" class="mb-6">
+                <!-- Extracted data will appear here -->
+            </div>
+
+            <button id="sendButton" class="w-full bg-green-500 hover:bg-green-600 text-white font-bold py-3 px-4 rounded-lg transition duration-300 shadow-lg transform hover:scale-[1.01] disabled:opacity-50" disabled>
+                4. Send Extracted Text to Recipient
+            </button>
+        </div>
+
+    </div>
+</body>
+</html>
